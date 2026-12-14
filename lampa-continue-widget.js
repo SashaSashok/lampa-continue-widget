@@ -1,4 +1,4 @@
-// Lampa Resume 0.3 — webOS, built-in HTML5 player, standard TorrServer streams
+// Lampa Resume 0.4 — webOS, built-in HTML5 player, standard TorrServer streams
 (function (w, d) {
     'use strict';
     function init() {
@@ -34,6 +34,29 @@
         }
         // Keep only public tracker endpoints, never account URLs or query strings.
         var magnets = {};
+        // Learn source metadata only from ordinary TorrServer playback.
+        var nativeSource = {}, resuming = false;
+        function sourceFields(obj, hash) {
+            var fields = {};
+            ['torrent','torrserver','torserver','is_torrent','isTorrent','from','source','type','player_type','torrent_hash','torrentHash'].forEach(function (name) {
+                var value = obj && obj[name];
+                if (typeof value === 'boolean' || value === hash ||
+                    (typeof value === 'string' && /^(torrent|torrents|torr?server)$/i.test(value)))
+                    fields[name] = value;
+            });
+            return fields;
+        }
+        var play = L.Player.play;
+        try {
+            L.Player.play = function (item) {
+                if (!resuming && item && typeof item.url === 'string') {
+                    var src = stream(item.url);
+                    if (src) nativeSource[src.hash] = sourceFields(item,src.hash);
+                }
+                return play.apply(this,arguments);
+            };
+        } catch (ignore) {}
+
         function publicTrackers(uri) {
             var out = [];
             String(uri || '').split('&').forEach(function (part) {
@@ -88,6 +111,7 @@
                 if (!k) return;
                 r.k = k;
                 var prev = find(k);
+                r.native = nativeSource[r.hash] || (prev && prev.hash === r.hash && prev.native) || {};
                 r.trackers = magnets[r.hash] || (prev && prev.hash === r.hash && prev.trackers) || '';
                 r.server = serverSettings();
                 session = {v:v,id:id,r:r,last:0};
@@ -161,13 +185,17 @@
                         var link = L.Torserver.stream(f.path,r.hash,+f.id).replace(/&preload(?=&|$)/,'&play');
                         var parsed = stream(link);
                         if (!parsed || parsed.hash !== r.hash || parsed.index !== +f.id) return;
-                        var item = {url:link,title:f.path.split('/').pop(),movie:card.movie};
+                        var item = {url:link,title:f.path.split('/').pop(),movie:card.movie,torrent:true};
+                        var fields = sourceFields(nativeSource[r.hash] || r.native,r.hash);
+                        Object.keys(fields).forEach(function (name) { item[name] = fields[name]; });
                         if (+f.id === r.index) selected = item;
                         list.push(item);
                     });
                     if (!selected) return fallback();
                     pending = {id:identity(r),k:r.k,time:r.time,attempts:0};
-                    L.Player.play(selected);
+                    resuming = true;
+                    try { L.Player.play(selected); }
+                    finally { resuming = false; }
                 } catch (err) { return fallback(); }
                 finish();
                 if (L.Player.playlist) L.Player.playlist(list);
