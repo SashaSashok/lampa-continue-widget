@@ -1,0 +1,453 @@
+// Pop Corn — webOS, built-in HTML5 player, standard TorrServer streams
+(function (w, d) {
+    'use strict';
+    var version = '0.8';
+    function notifyVersion(L, text) {
+        var shown = false;
+        function show() {
+            if (shown || !L.Noty || !L.Noty.show) return;
+            shown = true;
+            L.Noty.show(text);
+        }
+        if (w.appready) show();
+        else {
+            L.Listener.follow('app', function (e) { if (e.type === 'ready') show(); });
+            w.setTimeout(show, 4500);
+        }
+    }
+    function init() {
+        var L = w.Lampa, $ = w.jQuery || w.$;
+        if (!L || !L.Listener || !L.Player || !$ || !$.event) return;
+        if (w.lgTorrentResume) {
+            if (w.lgTorrentResumeVersion !== version)
+                notifyVersion(L, 'Pop Corn v' + version + ' не запущен. Отключите прежнюю версию.');
+            return;
+        }
+        w.lgTorrentResume = true;
+        var storage = 'lg_resume_v2', card, session, pending, bypass, manualUntil = 0;
+        function key(m) {
+            return m && m.id ? [m.source || '', m.first_air_date || m.original_name || m.media_type === 'tv' ? 'tv' : 'movie', m.id].join('|') : '';
+        }
+        function records() {
+            try { return JSON.parse(w.localStorage.getItem(storage) || '[]'); }
+            catch (e) { return []; }
+        }
+        function find(k) {
+            var a = records();
+            for (var i = 0; i < a.length; i++) if (a[i].k === k) return a[i];
+        }
+        function save(r) {
+            try {
+                var a = records().filter(function (x) { return x.k !== r.k; });
+                if (r.time > 0) a.unshift(r);
+                w.localStorage.setItem(storage, JSON.stringify(a.slice(0, 100)));
+            } catch (e) {}
+        }
+        function stream(url) {
+            var m = /^https?:\/\/[^?#]+?\/stream\/([^?#]*)\?([^#]+)/i.exec(url || '');
+            if (!m) return;
+            var h = /(?:^|&)link=([a-f0-9]{40})(?:&|$)/i.exec(m[2]);
+            var i = /(?:^|&)index=(\d+)(?:&|$)/.exec(m[2]);
+            if (h && i) return {hash:h[1].toLowerCase(),index:+i[1],file:basename(m[1])};
+        }
+        // Keep only public tracker endpoints, never account URLs or query strings.
+        var magnets = {};
+        var sources = {}, lastSource, chosen, busy;
+        function note(msg) {
+            if (L.Noty && L.Noty.show) L.Noty.show('Pop Corn ' + version + ' · ' + msg);
+        }
+        function clean(str) {
+            return String(str || '').replace(/\s+/g,' ').trim().toLowerCase();
+        }
+        function basename(path) {
+            try { path = decodeURIComponent(path); } catch (ignore) {}
+            return clean(path.split('/').pop());
+        }
+        function remember(o) {
+            var obj = o && (o.object || o);
+            var uri = obj && (obj.MagnetUri || obj.Link || obj.link);
+            if (typeof uri !== 'string' || !/^(magnet:\?|https?:\/\/)/i.test(uri)) return;
+            var match = /[?&]xt=urn:btih:([a-f0-9]{40})(?:&|$)/i.exec(uri);
+            lastSource = {uri:uri,at:Date.now(),server:serverSettings()};
+            if (match) {
+                var hash = match[1].toLowerCase();
+                sources[hash] = lastSource;
+                magnets[hash] = publicTrackers(uri);
+            }
+            return lastSource;
+        }
+        // Keep original torrent links only in memory. Associate links with confirmed hashes.
+        function hook(api,name,wrap) {
+            if (!api || typeof api[name] !== 'function') return;
+            var old = api[name];
+            try { api[name] = wrap(old); } catch (ignore) {}
+        }
+        hook(L.Torrent,'start',function (old) {
+            return function (o) {
+                if (!busy) { release(flow); chosen = null; pending = null; remember(o); }
+                return old.apply(this,arguments);
+            };
+        });
+        hook(L.Torserver,'hash',function (old) {
+            return function (o,done) {
+                var source = remember(o);
+                if (source && typeof done === 'function') {
+                    arguments[1] = function (data) {
+                        var hash = String(data && data.hash || data || '').toLowerCase();
+                        if (/^[a-f0-9]{40}$/.test(hash)) {
+                            sources[hash] = source;
+                            magnets[hash] = publicTrackers(source.uri);
+                        }
+                        return done.apply(this,arguments);
+                    };
+                }
+                return old.apply(this,arguments);
+            };
+        });
+        hook(L.Torserver,'files',function (old) {
+            return function (hash,done) {
+                var job = busy;
+                if (job && job.hash === String(hash).toLowerCase() && typeof done === 'function') {
+                    arguments[1] = function (data) {
+                        var files = data && (data.file_stats || data);
+                        if (busy === job && Array.isArray(files)) files.forEach(function (f) {
+                            if (f && +f.id === job.index && typeof f.path === 'string') job.file = basename(f.path);
+                        });
+                        return done.apply(this,arguments);
+                    };
+                }
+                return old.apply(this,arguments);
+            };
+        });
+        function rowName(el) {
+            var title = el.querySelector('[class*="__title"],[class*="__name"]');
+            return clean((title || el).textContent);
+        }
+        var rows = '.modal .selector, .selectbox .selector, .torrent-serial.selector, .torrent-file.selector, .pc-episode';
+        // Bind template data to its actual row without changing playlist order.
+        hook(L.Template,'get',function (old) {
+            return function (name,data) {
+                var result = old.apply(this,arguments);
+                if (/^torrent_file(_serial)?$/.test(name) && result && typeof result !== 'string') {
+                    var node = result.nodeType ? result : result[0];
+                    if (node && node.nodeType === 1) {
+                        var obj = data || {}, f = obj.file || obj;
+                        node.pcStream = stream(obj.url || f.url || '');
+                        if (typeof f.path === 'string') node.pcPath = basename(f.path);
+                        if (f.path && /^\d+$/.test(f.id)) node.pcIndex = +f.id;
+                        $(node).addClass('pc-episode');
+                    }
+                }
+                return result;
+            };
+        });
+        function stem(str) {
+            return clean(str).replace(/\.(mkv|avi|mp4|mov|ts|m4v|webm)$/i,'').replace(/[._\s]+/g,' ');
+        }
+        function episode(str) {
+            var m = /(?:^|[^a-z0-9])s0*(\d+)[ ._-]*e0*(\d+)(?!\d)/i.exec(str);
+            return m ? +m[1] + ':' + +m[2] : '';
+        }
+        function snapshot() {
+            var list = [], names = [], sig = 0;
+            $(rows).each(function () {
+                if (!$(this).is(':visible')) return;
+                var name = rowName(this);
+                if (!name) return;
+                list.push(this);
+                names.push(name);
+            });
+            var joined = names.join('|');
+            for (var i=0;i<joined.length;i++) sig = (sig*31+joined.charCodeAt(i))|0;
+            return {list:list,names:names,sig:list.length+':'+sig};
+        }
+        function capture(el) {
+            if ((!busy && (!lastSource || Date.now()-lastSource.at > 180000)) || !$(el).is(rows)) return;
+            var view = snapshot(), pos = view.list.indexOf(el), name = view.names[pos];
+            if (!name || name.length >= 300 || /https?:|magnet:|[?&]/i.test(name)) return;
+            if (!el.pcStream && !$(el).is('.torrent-serial,.torrent-file,.pc-episode') && view.list.length < 2) return;
+            chosen = {name:name,at:Date.now(),pos:pos,sig:view.sig};
+            if (busy) { busy = null; release(flow); }
+        }
+        function publicTrackers(uri) {
+            var out = [];
+            String(uri || '').split('&').forEach(function (part) {
+                if (part.slice(0,3) !== 'tr=' || out.length >= 12) return;
+                try {
+                    var tr = decodeURIComponent(part.slice(3));
+                    if (/^(udp|https?):\/\/[a-z0-9.-]+(:\d+)?(\/announce)?\/?$/i.test(tr))
+                        out.push('&tr=' + encodeURIComponent(tr));
+                } catch (ignore) {}
+            });
+            return out.join('');
+        }
+        function identity(r) {
+            return r.hash + ':' + r.index;
+        }
+        function serverSettings() {
+            if (!L.Storage) return '';
+            var str = ['torrserver_url','torrserver_url_two','torrserver_use_link'].map(function (k) {
+                return L.Storage.get(k,'');
+            }).join('|'), h = 0;
+            for (var i = 0; i < str.length; i++) h = ((h * 31) + str.charCodeAt(i)) | 0;
+            return h;
+        }
+        function current() {
+            var a = L.Activity.active();
+            if (!a || !/^(full|torrents)$/.test(a.component)) return '';
+            if (a.component === 'full' && card) return card.k;
+            var m = a.movie || a.card;
+            if (card && (!m || !m.id || m.id === card.movie.id)) return card.k;
+            return key(m);
+        }
+        // Only a one-click resume owns a transition and a return destination.
+        var flow;
+        function reveal(f, fade) {
+            if (!f || !f.layer) return;
+            var layer = f.layer;
+            f.layer = null;
+            function remove() { if (layer.parentNode) layer.parentNode.removeChild(layer); }
+            if (fade) { layer.style.opacity = '0'; w.setTimeout(remove,180); }
+            else remove();
+        }
+        function release(f) {
+            if (!f || flow !== f) return;
+            reveal(f,false);
+            flow = null;
+        }
+        function begin(target) {
+            release(flow);
+            var f = flow = {target:target};
+            if (d.body && d.createElement) {
+                var layer = f.layer = d.createElement('div');
+                layer.style.cssText = 'position:fixed;top:0;right:0;bottom:0;left:0;z-index:2147483647;background:#0c0e12;color:#eee;display:flex;align-items:center;justify-content:center;pointer-events:none;transition:opacity .16s ease-out';
+                layer.textContent = 'Продолжаем просмотр…';
+                d.body.appendChild(layer);
+                w.setTimeout(function () { reveal(f,false); },12000);
+            }
+            return f;
+        }
+        function showFrame(f,v) {
+            if (!f || !f.layer || f.waiting || v.seeking || v.readyState < 2) return;
+            f.waiting = true;
+            function done() {
+                f.waiting = false;
+                if (flow === f && !v.seeking && v.readyState >= 2) reveal(f,true);
+            }
+            if (typeof v.requestVideoFrameCallback === 'function') v.requestVideoFrameCallback(done);
+            w.setTimeout(done,150);
+        }
+        function returning(f) {
+            if (!f || !f.started || !f.row || f.closing || flow !== f) return;
+            f.closing = true;
+            var panel = f.row.closest && f.row.closest('.modal,.selectbox');
+            var opacity = panel && panel.style.opacity;
+            if (panel) panel.style.opacity = '0';
+            function restore() {
+                if (panel && panel.style.opacity === '0') panel.style.opacity = opacity;
+            }
+            w.setTimeout(restore,350);
+            // Wait for Lampa to restore its controller before closing the original dialog.
+            w.setTimeout(function () {
+                if (flow !== f) return restore();
+                var c = L.Controller, active = c && c.enabled && c.enabled();
+                var same = current() === f.target.k && d.contains(f.row) &&
+                    $(f.row).is(':visible') && $(f.row).is('.modal .selector, .selectbox .selector');
+                if (!same || !active || !/^(modal|selectbox|select)$/.test(active.name)) {
+                    restore();
+                    f.closing = false;
+                    return;
+                }
+                release(f);
+                if (typeof active.back === 'function') active.back();
+                else if (typeof c.back === 'function') c.back();
+            },0);
+        }
+        hook(L.Controller,'toggle',function (old) {
+            return function (name) {
+                var result = old.apply(this,arguments), f = flow;
+                if (f && f.started && /^(modal|selectbox|select)$/.test(name)) returning(f);
+                return result;
+            };
+        });
+        if (L.Player.listener && L.Player.listener.follow) {
+            L.Player.listener.follow('destroy',function () {
+                var f = flow;
+                if (!f || !f.started) return;
+                reveal(f,false);
+                returning(f);
+                w.setTimeout(function () { if (flow === f && f.exiting) release(f); },1800);
+                f.exiting = true;
+            });
+        }
+        if (d.addEventListener) d.addEventListener('keydown',function (e) {
+            if (!flow || !flow.layer || [8,27,461,10009].indexOf(e.keyCode)<0) return;
+            reveal(flow,false);
+            if (!flow.started) { busy = pending = null; release(flow); }
+        },true);
+        function track(e) {
+            var v = e.target;
+            if (!v || v.tagName !== 'VIDEO') return;
+            var r = stream(v.currentSrc || v.src);
+            if (!r) return;
+            var id = identity(r), k;
+            if (!session || session.v !== v || session.id !== id || e.type === 'loadedmetadata') {
+                k = pending && pending.id === id ? pending.k : current();
+                if (!k && session && session.r.hash === r.hash) k = session.r.k;
+                if (!k) return;
+                r.k = k;
+                var prev = find(k);
+                if (busy) busy = null;
+                if (pending && pending.id !== id) pending = null;
+                if (chosen && Date.now()-chosen.at < 90000) {
+                    r.label = chosen.name; r.pos = chosen.pos; r.sig = chosen.sig;
+                }
+                else if (prev && identity(prev) === id) {
+                    r.label = prev.label; r.pos = prev.pos; r.sig = prev.sig;
+                }
+                chosen = null;
+                r.trackers = magnets[r.hash] || (prev && prev.hash === r.hash && prev.trackers) || '';
+                r.server = serverSettings();
+                session = {v:v,id:id,r:r,last:0};
+            }
+            r = session.r;
+            var f = flow;
+            if (f && f.target.id === id && r.k === f.target.k && (f.started || e.type !== 'pause')) {
+                f.started = true;
+                f.exiting = false;
+            } else if (f && e.type === 'loadedmetadata' && !f.started) release(f);
+            if (pending && pending.id === id) {
+                if (v.readyState < 1 || v.seeking) return;
+                if (Math.abs(v.currentTime - pending.time) > 2) {
+                    if (pending.attempts++ < 4) {
+                        try { v.currentTime = pending.time; } catch (err) {}
+                        return;
+                    }
+                    reveal(f,false);
+                }
+                pending = null;
+            }
+            if (f && f.started && f.target.id === id) showFrame(f,v);
+            if (e.type === 'ended') { r.time = 0; save(r); session = null; return; }
+            if (v.seeking || !(v.currentTime > 0) || e.type === 'loadedmetadata') return;
+            if (e.type === 'timeupdate' && Date.now() - session.last < 4000) return;
+            session.last = Date.now();
+            r.time = Math.floor(v.currentTime);
+            if (r.time) save(r);
+        }
+        ['loadedmetadata','loadeddata','canplay','playing','timeupdate','seeked','pause','ended'].forEach(function (name) {
+            d.addEventListener(name, track, true);
+        });
+        function normal(el, event) {
+            bypass = true;
+            try { $(el).trigger(event); } finally { bypass = false; }
+        }
+        function resume(el,event,r) {
+            if (busy) return;
+            if (!L.Torrent || typeof L.Torrent.start !== 'function') {
+                note('N1 · Нет штатного запуска Torrent.start');
+                return normal(el,event);
+            }
+            var movie = card.movie, title = movie.title || movie.name || '';
+            var src = sources[r.hash];
+            var original = src && src.server === serverSettings() && src.uri;
+            var uri = original || 'magnet:?xt=urn:btih:' + r.hash + publicTrackers(r.trackers);
+            var obj = {Title:title,title:title,Link:uri,MagnetUri:/^magnet:/i.test(uri) ? uri : '',InfoHash:r.hash};
+            var ticket = busy = {hash:r.hash,index:r.index,file:r.file}, start = Date.now(), previous = $(rows).toArray();
+            var target = pending = {id:identity(r),k:r.k,time:r.time,attempts:0};
+            var transition = begin(target);
+            function stop(msg) {
+                if (busy !== ticket) return;
+                busy = null;
+                if (pending === target) pending = null;
+                release(transition);
+                if (msg) note(msg);
+            }
+            function inspect() {
+                if (busy !== ticket) return;
+                if (!d.contains(el) || current() !== r.k || serverSettings() !== r.server) return stop();
+                var view = snapshot(), count = 0, byId = [], found = [], labels = [], episodes = [], saved = [];
+                view.list.forEach(function (node,i) {
+                    if (previous.indexOf(node) >= 0) return;
+                    count++;
+                    var name = view.names[i], file = ticket.file || '';
+                    if (node.pcStream) {
+                        if (identity(node.pcStream) === identity(r)) byId.push(node);
+                        return;
+                    }
+                    if (typeof node.pcIndex === 'number') {
+                        if (node.pcIndex === r.index) byId.push(node);
+                        return;
+                    }
+                    if (file && (node.pcPath === file || stem(basename(name)) === stem(file))) found.push(node);
+                    if (r.label && name === r.label) {
+                        if (r.sig === view.sig && r.pos === i && view.list.length > 1) saved.push(node);
+                        if (node.pcPath || $(node).is('.torrent-serial,.torrent-file,.pc-episode') || episode(name)) labels.push(node);
+                    }
+                    if (episode(file) && episode(file) === episode(name)) episodes.push(node);
+                });
+                var match = byId.length ? byId : found.length ? found : saved.length ? saved : labels.length ? labels : episodes;
+                if (match.length === 1 && ticket.last === match[0]) {
+                    busy = null;
+                    transition.row = match[0];
+                    $(match[0]).trigger('hover:enter');
+                    return;
+                }
+                ticket.last = match.length === 1 ? match[0] : null;
+                var elapsed = Date.now()-start;
+                if (count && !ticket.first) ticket.first = Date.now();
+                if (count && Date.now()-ticket.first > 2500)
+                    return stop('N3 · Выберите серию вручную для запоминания');
+                if (elapsed > 18000) return stop('N2 · Нет списка файлов. Проверьте окно TorrServer');
+                w.setTimeout(inspect,200);
+            }
+
+            try { L.Torrent.start(obj,movie); }
+            catch (err) { return stop('N4 · Ошибка запуска раздачи'); }
+            w.setTimeout(inspect,200);
+            w.setTimeout(function () { if (pending === target) pending = null; },120000);
+        }
+        L.Listener.follow('full', function (e) {
+            if (e.type !== 'complite' && e.type !== 'complete') return;
+            var m = e.data && e.data.movie;
+            if (!key(m)) return;
+            card = {movie:m,k:key(m)};
+            var root = $(e.object.activity.render());
+            var buttons = root.find('.full-start__button, .full-start-new__button, .view--torrent, .view--play');
+            var exact = buttons.filter(function () { return $.trim($(this).text()).toLowerCase() === 'смотреть'; });
+            (exact.length ? exact : buttons.filter('.view--torrent')).each(function () {
+                if (!this.lgResumeKey) $(this).on('hover:long.lgResume hover:enter.lgResume', function () {});
+                this.lgResumeKey = key(m);
+            });
+        });
+        ['hover:enter','hover:long','click'].forEach(function (name) {
+            var hook = $.event.special[name] || ($.event.special[name] = {});
+            var old = hook.preDispatch;
+            hook.preDispatch = function (ev) {
+                if (old && old.apply(this, arguments) === false) return false;
+                if (!bypass && !this.lgResumeKey && (name === 'hover:enter' || name === 'click') && this.nodeType === 1) capture(this);
+                if (bypass || !this.lgResumeKey || !card || this.lgResumeKey !== card.k) return;
+                var r = find(card.k);
+                if (!r || r.server !== serverSettings() || current() !== r.k || !/^[a-f0-9]{40}$/.test(r.hash) ||
+                    !L.Torserver) return;
+                ev.preventDefault();
+                ev.stopImmediatePropagation();
+                if (name === 'hover:long') {
+                    release(flow);
+                    busy = pending = null;
+                    manualUntil = Date.now() + 700;
+                    normal(this,'hover:enter');
+                } else if (Date.now() >= manualUntil) resume(this,name,r);
+                return false;
+            };
+        });
+        w.lgTorrentResumeVersion = version;
+        notifyVersion(L, 'Pop Corn v' + version + ' загружен');
+    }
+    if (w.Lampa && w.Lampa.Listener && w.Lampa.Player) init();
+    else {
+        var timer = setInterval(function () {
+            if (w.Lampa && w.Lampa.Player) { clearInterval(timer); init(); }
+        }, 500);
+    }
+})(window, document);
