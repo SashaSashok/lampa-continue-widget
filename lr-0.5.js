@@ -1,10 +1,28 @@
-// Lampa Resume 0.4 — webOS, built-in HTML5 player, standard TorrServer streams
+// Lampa Resume — webOS, built-in HTML5 player, standard TorrServer streams
 (function (w, d) {
     'use strict';
+    var version = '0.5';
+    function notifyVersion(L, text) {
+        var shown = false;
+        function show() {
+            if (shown || !L.Noty || !L.Noty.show) return;
+            shown = true;
+            L.Noty.show(text);
+        }
+        if (w.appready) show();
+        else {
+            L.Listener.follow('app', function (e) { if (e.type === 'ready') show(); });
+            w.setTimeout(show, 4500);
+        }
+    }
     function init() {
         var L = w.Lampa, $ = w.jQuery || w.$;
         if (!L || !L.Listener || !L.Player || !$ || !$.event) return;
-        if (w.lgTorrentResume) return;
+        if (w.lgTorrentResume) {
+            if (w.lgTorrentResumeVersion !== version)
+                notifyVersion(L, 'Lampa Resume v' + version + ' не запущен. Отключите прежнюю версию.');
+            return;
+        }
         w.lgTorrentResume = true;
         var storage = 'lg_resume_v2', card, session, pending, bypass, manualUntil = 0;
         function key(m) {
@@ -250,6 +268,8 @@
                 return false;
             };
         });
+        w.lgTorrentResumeVersion = version;
+        notifyVersion(L, 'Lampa Resume v' + version + ' загружен');
     }
     if (w.Lampa && w.Lampa.Listener && w.Lampa.Player) init();
     else {
